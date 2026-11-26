@@ -4,15 +4,23 @@
 """
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 from app.seed import SEED_ROWS
+
+# 工作台内部表：只通过专属路由/面板访问，不计入运营概览的业务模块统计。
+INTERNAL_TABLES = frozenset({
+    "deliver_fragment",
+    "supplement_order",
+    "supplement_receipt",
+})
 
 
 class Store:
     def __init__(self) -> None:
         self._tables: dict[str, list[dict[str, Any]]] = {
-            name: [dict(row) for row in rows] for name, rows in SEED_ROWS.items()
+            name: copy.deepcopy(rows) for name, rows in SEED_ROWS.items()
         }
 
     def module_names(self) -> list[str]:
@@ -20,9 +28,14 @@ class Store:
 
     def reload_seed(self) -> None:
         """把全部表恢复成 seed.py 的初始示例数据，供本地重置与测试隔离使用。"""
-        self._tables = {
-            name: [dict(row) for row in rows] for name, rows in SEED_ROWS.items()
+        fresh = {
+            name: copy.deepcopy(rows) for name, rows in SEED_ROWS.items()
         }
+        # 运行期通过领域服务新建的表（如分片/补投工单）也要一并清空，
+        # 否则跨用例残留会污染下一轮断言。
+        for name in self._tables:
+            fresh.setdefault(name, [])
+        self._tables = fresh
 
     def rows(self, module: str) -> list[dict[str, Any]]:
         return self._tables.setdefault(module, [])
@@ -36,6 +49,8 @@ class Store:
     def overview(self) -> dict[str, object]:
         modules: list[dict[str, object]] = []
         for name in self.module_names():
+            if name in INTERNAL_TABLES:
+                continue
             rows = self.rows(name)
             modules.append({
                 "name": name,

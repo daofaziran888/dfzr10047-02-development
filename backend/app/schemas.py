@@ -29,3 +29,39 @@ class EntryPayload(BaseModel):
 class ActionPayload(BaseModel):
     action: str
     remark: str | None = None
+
+
+class SupplementClaimPayload(BaseModel):
+    deliver_no: str
+    round_no: str
+    part_no: int
+    operator: str = "on-call"
+    claim_time: str
+
+
+class FragmentInitPayload(BaseModel):
+    deliver_no: str
+    part_count: int
+    version: str
+    missing_parts: list[int] = Field(default_factory=list)
+    round_no: str = "v1"
+
+
+class SupplementReceiptPayload(BaseModel):
+    outcome: str
+    version: str
+    content: str = ""
+    receipt_time: str
+
+
+class SupplementVerifyPayload(BaseModel):
+    target_present: bool
+    observed_content: str = ""
+    verify_time: str
+
+
+class ReplacementPartPayload(BaseModel):
+    deliver_no: str
+    part_no: int
+    version: str
+    round_no: str = "v2"

@@ -60,6 +60,15 @@
             >
               {{ action }}
             </button>
+            <button
+              v-if="meta.key === 'result_deliver'"
+              class="link"
+              type="button"
+              :data-testid="`open-workbench-${row.id}`"
+              @click="openSupplement(String(row[deliverNoField]))"
+            >
+              缺片补投
+            </button>
           </td>
         </tr>
         <tr v-if="!rows.length">
@@ -69,6 +78,12 @@
         </tr>
       </tbody>
     </table>
+
+    <SupplementPanel
+      v-if="meta.key === 'result_deliver' && selectedDeliverNo"
+      :key="selectedDeliverNo"
+      :deliver-no="selectedDeliverNo"
+    />
 
     <div v-if="showCreate" class="modal-backdrop" data-testid="create-modal">
       <form class="modal" @submit.prevent="submitCreate">
@@ -104,6 +119,7 @@ import {
   runAction as applyAction,
 } from '@/api/backend-service'
 import type { EntryRow } from '@/data/types'
+import SupplementPanel from '@/views/SupplementPanel.vue'
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
@@ -115,6 +131,13 @@ const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
+// 结果投递模块：当前打开缺片补投工作台的投递记录编号。
+const deliverNoField = '投递记录编号'
+const selectedDeliverNo = ref('')
+
+function openSupplement(deliverNo: string) {
+  selectedDeliverNo.value = selectedDeliverNo.value === deliverNo ? '' : deliverNo
+}
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
   { label: meta.metrics[1], value: rows.value.filter((row) => row.status === meta.statuses[1]).length },

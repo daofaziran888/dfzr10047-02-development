@@ -1,9 +1,16 @@
-"""重解析任务领域服务：按位点择定覆盖策略并编排历史批次重解析流程，产出重解析单数据集。"""
+"""重解析任务领域服务：按位点择定覆盖策略并编排历史批次重解析流程，产出重解析单数据集。
+
+替换件协同口径：
+- 重解析批次可为旧产物的同号分片生成替换件（新轮次 v2+），与旧件并存待补；
+- 缺片补投工作台办结后，重解析单同步取得实际送达的版本与片号，
+  并判断哪些缺片还能被替换件顶替、哪些旧件已实际写入只能保留。
+"""
 from __future__ import annotations
 
 from typing import Any
 
 from app.services.base import BaseModuleService
+from app.services.result_deliver import FRAGMENT_RECEIVED, OLD_ROUND
 from app.store import store
 
 
@@ -193,6 +200,135 @@ class ReparseTaskService(BaseModuleService):
         task["abnormal"] = True
         task["重解析结论"] = f"中止：{reason}"
         return True, f"重解析单 {task_no} 已中止：{reason}"
+
+    # ------------------------------------------------------------------
+    # 替换件生成与缺片补投协同
+    # ------------------------------------------------------------------
+    def produce_replacement_part(self, task_no: str, deliver_no: str, part_no: int,
+                                 version: str, round_no: str = "v2"
+                                 ) -> tuple[bool, str, dict[str, Any] | None]:
+        """重解析批次为旧产物的同号分片生成替换件，旧件与替换件并存。"""
+        task = self._find(task_no)
+        if task is None:
+            return False, f"重解析单 {task_no} 不存在", None
+        if task.get("status") == "被中止":
+            return False, f"重解析单 {task_no} 已中止，不能再生成替换件", None
+
+        deliver_svc = self._deliver_service()
+        ok, msg, fragment = deliver_svc.register_replacement_fragment(
+            deliver_no, part_no, version, task_no, round_no=round_no)
+        if not ok:
+            return False, msg, None
+
+        produced = task.setdefault("替换件清单", [])
+        produced.append({
+            "投递记录编号": deliver_no,
+            "轮次": round_no,
+            "片号": str(part_no),
+            "产物版本": version,
+            "生成时间": "",
+        })
+        task["替换件同步状态"] = "替换件已生成，等待缺片补投实际送达"
+        return True, msg, fragment
+
+    def sync_workbench_delivery(self, task_no: str) -> tuple[bool, str, dict[str, Any] | None]:
+        """同步缺片补投工作台的处理结果，取得实际送达版本与片号。"""
+        task = self._find(task_no)
+        if task is None:
+            return False, f"重解析单 {task_no} 不存在", None
+
+        produced = list(task.get("替换件清单") or [])
+        if not produced:
+            return False, f"重解析单 {task_no} 尚未生成替换件，无可同步的补投结果", None
+
+        deliver_svc = self._deliver_service()
+        synced: list[dict[str, Any]] = []
+        for item in produced:
+            deliver_no = str(item.get("投递记录编号"))
+            round_no = str(item.get("轮次"))
+            part_no = int(item.get("片号", 0))
+            ledger = deliver_svc.ledger_entry(deliver_no, round_no, part_no)
+            fragment = deliver_svc._find_fragment(deliver_no, round_no, part_no)
+            synced.append({
+                "投递记录编号": deliver_no,
+                "轮次": round_no,
+                "片号": str(part_no),
+                "产物版本": item.get("产物版本"),
+                "实际送达版本": ledger.get("产物版本") if ledger else "",
+                "实际送达片号": ledger.get("片号") if ledger else "",
+                "实际收件内容": ledger.get("实际收件内容") if ledger else "",
+                "回执号": ledger.get("回执号") if ledger else "",
+                "替换件分片状态": fragment.get("分片状态") if fragment else "",
+            })
+
+        task["实际送达同步"] = synced
+        replaceable, retained = self._classify_replaceability(task_no, produced, deliver_svc)
+        task["可替换缺片"] = replaceable
+        task["保留旧件缺片"] = retained
+        task["替换件同步状态"] = (
+            f"已同步 {len(synced)} 个替换件：可替换 {len(replaceable)} 片，"
+            f"旧件已实际写入保留 {len(retained)} 片"
+        )
+        return True, task["替换件同步状态"], {
+            "实际送达": synced,
+            "可替换缺片": replaceable,
+            "保留旧件缺片": retained,
+        }
+
+    def _classify_replaceability(
+        self, task_no: str, produced: list[dict[str, Any]],
+        deliver_svc,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """判断缺片还能否被替换：以旧件分片的实际状态为准。
+
+        旧件已确认收件（已收或台账已有实际写入）的只能保留，其余缺片由替换件顶替。
+        """
+        replaceable: list[dict[str, Any]] = []
+        retained: list[dict[str, Any]] = []
+        for item in produced:
+            deliver_no = str(item.get("投递记录编号"))
+            part_no = int(item.get("片号", 0))
+            old_fragment = deliver_svc._find_fragment(deliver_no, OLD_ROUND, part_no)
+            old_ledger = deliver_svc.ledger_entry(deliver_no, OLD_ROUND, part_no)
+            old_confirmed = (
+                old_fragment is not None
+                and old_fragment.get("分片状态") == FRAGMENT_RECEIVED
+            ) or old_ledger is not None
+            if old_confirmed:
+                retained.append({
+                    "投递记录编号": deliver_no,
+                    "片号": str(part_no),
+                    "原因": "旧件已确认实际写入，替换件不能覆盖已确认内容",
+                    "旧件回执号": old_ledger.get("回执号") if old_ledger else "",
+                })
+            else:
+                replaceable.append({
+                    "投递记录编号": deliver_no,
+                    "片号": str(part_no),
+                    "轮次": item.get("轮次"),
+                    "产物版本": item.get("产物版本"),
+                    "旧件分片状态": old_fragment.get("分片状态") if old_fragment else "",
+                })
+        return replaceable, retained
+
+    def replacement_status(self, task_no: str) -> dict[str, Any]:
+        """输出重解析单替换件与缺片补投的协同视图。"""
+        task = self._find(task_no)
+        if task is None:
+            return {"重解析编号": task_no, "替换件清单": [], "实际送达同步": []}
+        return {
+            "重解析编号": task_no,
+            "覆盖策略": task.get("覆盖策略"),
+            "替换件清单": list(task.get("替换件清单") or []),
+            "实际送达同步": list(task.get("实际送达同步") or []),
+            "可替换缺片": list(task.get("可替换缺片") or []),
+            "保留旧件缺片": list(task.get("保留旧件缺片") or []),
+            "替换件同步状态": task.get("替换件同步状态", ""),
+        }
+
+    def _deliver_service(self):
+        from app.services.result_deliver import ResultDeliverService
+        return ResultDeliverService()
 
     def pending_tasks(self) -> list[dict[str, Any]]:
         """列出待执行/执行中的重解析单，供调度看板消费。"""
